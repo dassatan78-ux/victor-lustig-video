@@ -1,0 +1,162 @@
+name: Render Victor Lustig 15-Min 1080p Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_title:
+        description: "Output MP4 filename (no spaces)"
+        required: true
+        default: "Victor_Lustig_HistoryZoom"
+
+jobs:
+  render-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg, Python deps & Playwright Chromium
+        working-directory: victor_lustig_kit
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install numpy
+          npm install playwright
+          npx playwright install chromium --with-deps
+
+      - name: Mix Audio (-6.0 dB music & SFX lock)
+        working-directory: victor_lustig_kit
+        run: |
+          python3 tools/audio_longform.py work/beats.json --out work
+          python3 tools/mix_longform.py voice.mp3 work/music.wav work/sfx.wav --out work/final_audio.wav
+
+      - name: Render 30fps Frames (4 parallel workers, 720p->1080p)
+        working-directory: victor_lustig_kit
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          m = Path("web/main.js")
+          m.write_text(
+              m.read_text()
+              .replace("const W = 1920;", "const W = 1280;")
+              .replace("const H = 1080;", "const H = 720;")
+              .replace("antialias: true", "antialias: false")
+              .replace("2048, 2048", "512, 512")
+              .replace("0.94", "0.86")
+          )
+          fast_js = """
+          import fs from "node:fs";
+          import path from "node:path";
+          import http from "node:http";
+          import { chromium } from "playwright";
+
+          const beatsData = JSON.parse(fs.readFileSync("work/beats.json", "utf8"));
+          const webDir = path.resolve("web");
+          const mime = { ".html": "text/html", ".js": "application/javascript", ".json": "application/json" };
+
+          const server = http.createServer((req, res) => {
+            const cleanUrl = (req.url || "/").split("?")[0];
+            const filePath = path.join(webDir, cleanUrl === "/" ? "index.html" : cleanUrl);
+            if (!fs.existsSync(filePath)) { res.writeHead(404); res.end("Not found"); return; }
+            res.writeHead(200, { "Content-Type": mime[path.extname(filePath)] || "application/octet-stream" });
+            fs.createReadStream(filePath).pipe(res);
+          });
+
+          await new Promise((r) => server.listen(0, "127.0.0.1", r));
+          const port = server.address().port;
+
+          const WORKERS = 4;
+          const jobs = [];
+          for (const ch of beatsData.chapters) {
+            const chDir = `frames/ch${String(ch.chapter).padStart(2, "0")}`;
+            fs.mkdirSync(chDir, { recursive: true });
+            for (let f = ch.start_frame; f < ch.end_frame; f++) {
+              const outFile = `${chDir}/f${String(f).padStart(6, "0")}.jpg`;
+              if (!fs.existsSync(outFile)) jobs.push({ f, outFile });
+            }
+          }
+          console.log(`Total 30fps frames to render: ${jobs.length}`);
+
+          let nextIdx = 0;
+          async function runWorker() {
+            const browser = await chromium.launch({
+              args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--no-sandbox", "--disable-dev-shm-usage"],
+            });
+            const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+            await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "networkidle" });
+            await page.evaluate((b) => window.setBeats(b), beatsData);
+            await page.waitForFunction(() => window.ready === true);
+            while (true) {
+              const idx = nextIdx++;
+              if (idx >= jobs.length) break;
+              const { f, outFile } = jobs[idx];
+              const dataUrl = await page.evaluate((frame) => window.renderFrame(frame), f);
+              fs.writeFileSync(outFile, Buffer.from(dataUrl.split(",")[1], "base64"));
+              if (idx % 500 === 0) console.log(`Progress: ${idx}/${jobs.length}`);
+            }
+            await browser.close();
+          }
+
+          await Promise.all(Array.from({ length: WORKERS }, () => runWorker()));
+          server.close();
+          console.log("ALL FRAMES DONE!");
+          """
+          Path("render_fast.mjs").write_text(fast_js)
+          EOF
+          node render_fast.mjs
+
+      - name: Assemble Final 1080p MP4 (YouTube + Mobile Compatible)
+        working-directory: victor_lustig_kit
+        run: |
+          python3 - << 'EOF'
+          import subprocess
+          from pathlib import Path
+
+          title = "${{ inputs.video_title }}"
+          Path("out").mkdir(exist_ok=True)
+          Path("work/chapters").mkdir(parents=True, exist_ok=True)
+          concat_lines = []
+          for chdir in sorted(Path("frames").glob("ch*")):
+              if not chdir.is_dir():
+                  continue
+              out_mp4 = Path("work/chapters") / f"{chdir.name}.mp4"
+              subprocess.run([
+                  "ffmpeg", "-y", "-framerate", "30",
+                  "-i", str(chdir / "f%06d.jpg"),
+                  "-vf", "scale=1920:1080:flags=lanczos",
+                  "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+                  "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+                  str(out_mp4),
+              ], check=True)
+              concat_lines.append(f"file '{out_mp4.resolve().as_posix()}'")
+
+          concat_file = Path("work/concat_list.txt")
+          concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+          final_mp4 = Path("out") / f"{title}_1080p.mp4"
+          subprocess.run([
+              "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
+              "-i", "work/final_audio.wav",
+              "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+              "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+              "-movflags", "+faststart",
+              "-shortest", str(final_mp4),
+          ], check=True)
+          EOF
+
+      - name: Upload Final 15-Min MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.video_title }}_1080p
+          path: victor_lustig_kit/out/*.mp4
+          retention-days: 7
